@@ -32,7 +32,7 @@ def main():
 
         renderer.draw(engine.level, engine.level.get_camera_offset())
 
-        if engine.done:
+        if engine.done and renderer.font is not None:
             text = renderer.font.render(
                 "Press R to restart",
                 True,

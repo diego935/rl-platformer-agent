@@ -7,7 +7,7 @@ class RewardFunction:
     def __init__(self):
         self.prev_kills = 0
 
-    def reset(self):
+    def reset(self, start_x=None):
         self.prev_kills = 0
 
     def calculate(self, engine):

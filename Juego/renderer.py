@@ -9,10 +9,18 @@ CLOUD_HIGHLIGHT = '#4A5A7B'
 class Renderer:
     def __init__(self, screen):
         self.screen = screen
-        self.font = pygame.font.Font(None, 36)
+        self.font = self._load_font()
         self.clock = pygame.time.Clock()
         self.show_debug = False
         self.clouds = self._generate_clouds(12)
+
+    def _load_font(self):
+        # pygame.font depende de SDL_ttf, que puede no estar en el sistema.
+        # Si falta, seguimos sin texto (no crashea).
+        try:
+            return pygame.font.Font(None, 36)
+        except Exception:
+            return None
 
     def _generate_clouds(self, count):
         clouds = []
@@ -65,6 +73,8 @@ class Renderer:
         self.clock.tick(FPS)
 
     def _draw_debug(self, level, camera_offset):
+        if self.font is None:
+            return
         player = level.player
         lines = [
             f"Pos: ({player.rect.x}, {player.rect.y})",
