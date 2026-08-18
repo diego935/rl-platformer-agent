@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Entornos virtuales
+venv/
+
+# Artefactos generados
+imagen.png
+mapa_hitboxes.png
+
+# Logs de entrenamiento
+logs/
+Logs/generations/*
+!Logs/generations/.gitkeep
+
+# Modelos y vídeos
+*.pt
+*.pth
+*.mp4
