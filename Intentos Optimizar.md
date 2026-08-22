@@ -1,0 +1,10 @@
+Ahora mismo la GPU esta ociosa, pero por lo que recuerdo de CUDA ir y volver a GPU es muerte, si mando un state para traer un FP y calcular el reward y state nuevos para volver a GPU, para poder llevar más de un frame a la vez se pueden simular al mismo tiempo N entrenamientos llevar N states para calcular N FP y optimizaciones
+
+- Opción 1:  Entrenar a todas con un vector de rewards comun como la suma de cada vector por separado, si fuera determinista esto es como entrenar solo, pero con reward=N* reward, al ser no determinista pero manteniendo todas los mismos pesos se suaviza el indeterminismo al aumentar N, la exploración improbable puede verse eclipsada en reward? O hacer lo mismo con la funcion de perdida
+
+- Opción 2: separarlas y mandar a cada una su vector de rewards, los pesos podrían variar entre distintas redes, si se aproximan a distintos mínimos locales combinaciones de ellos pueden empeorarlas, aplicar algoritmos genéticos para quedarse con las K mejores y lanzar [N/K] (Y repartir el resto entre las mejores) en la siguiente ronda de cada?
+
+- Opción 3: Aplicar AG directamente
+
+- Opción 4: Como la opción 1 pero con solo una red, le paso a la red un estado y me devuelve N estados potencialmente distintos y a partir de aquí la misma red juega N partidas al mismo tiempo, como el que jugó varias partidas de ajedrez al mismo tiempo en Candeleda,
+Quizás pueda tener 2 lotes de N simulaciones al mismo tiempo, en lugar de un solo lote que vaya y venga y por lo tanto o la GPU o la CPU están ociosas, mantener a ambas ocupadas intercambiando los lotes, hacer lectura y después escritura a GPU así puede seguir directamente sin esperar a que la CPU procese el lote que acaba de soltar, en este caso la red no tiene memoria, por lo que no importa cambiar entre 2 lotes, (Quizás debería tener memoria para saber hacia donde se mueven los enemigos, eso no puede saberlo con una imagen, podría saberlo si los enemigos tuvieran orientación, pero si alguna vez caminan marcha atrás lo va a flipar

@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import cv2
 import general
 import numpy as np
 import torch
@@ -56,7 +57,7 @@ class Agente_CNN(nn.Module):
         x = F.relu(self.fc2(x))
         x = F.relu(self.fc3(x))
         x = self.fc4(x)
-        x = torch.sigmoid(x)  # Convierte &(x,y)\in [0,1] \times [0,1]&
+        x = torch.sigmoid(x)  # Convierte $(x,y)\in [0,1] \times [0,1]$
         return x
 
 
@@ -95,16 +96,17 @@ def train_CNN():
 
     def train_one_episode(gamma=0.99):
         engine.reset()
-        state = engine.get_pixels()
         log_probs = []
         rewards = []
         done = False
 
         while not done:
+            state = engine.get_pixels()
+            video.write(state)
             state_t = torch.from_numpy(state).float().permute(2, 0, 1)
             state_t = resize_transform(state_t)
             state_t = state_t.unsqueeze(0)
-            # Action &\in \mathbb R^3& pero no se pueden dar al mismo tiempo la tecla de izquierda y derecha,
+            # Action $\in \mathbb R^3$ pero no se pueden dar al mismo tiempo la tecla de izquierda y derecha,
             # Se usan 2 Bernuillis, una de ellas usa 0, 1 para izquierda o derecha
 
             prob = agent(state_t)
@@ -118,23 +120,34 @@ def train_CNN():
 
             action_x = int(action_x.item())
             action = ActionState(1 - action_x, action_x, int(action_y.item()))
+
+            # OPTIMIZE:: Añadir un Skips frame, se calcula una acción cada N frames y los N-1 intermedios se repite.
+
             reward, done, info = engine.step(action)
 
             log_probs.append(log_prob)
             rewards.append(reward)
 
         # Calculamos la loss final ponderada por los retornos futuros
-        loss = calculate_loss(log_probs, rewards, gamma=gamma)
+        cv2.destroyAllWindows()
+        video.release()
 
+        loss = calculate_loss(log_probs, rewards, gamma=gamma)
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
 
         return sum(rewards)
 
+    if True:  # TODO: Añadir opción por terminal para crear un video
+        video_name = "video_final.mp4"
+        height, width, layers = engine.get_pixels().shape
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        video = cv2.VideoWriter(video_name, fourcc, 60.0, (width, height))
+
     # Ejecutamos el entrenamiento
     print("Iniciando entrenamiento...")
-    for i in range(11):
+    for i in range(1):
         score = train_one_episode()
         if i % 10 == 0:
             print(f"Episodio {i}: Puntuación final = {score}")
