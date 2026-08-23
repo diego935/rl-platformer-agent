@@ -61,7 +61,7 @@ class Agente_CNN(nn.Module):
         return x
 
 
-def train_CNN():
+def train_CNN(grabar: bool):
     engine = Engine()
     agent = Agente_CNN()
 
@@ -102,15 +102,17 @@ def train_CNN():
 
         while not done:
             state = engine.get_pixels()
-            video.write(state)
+
+            if grabar:
+                video.write(state)
             state_t = torch.from_numpy(state).float().permute(2, 0, 1)
             state_t = resize_transform(state_t)
             state_t = state_t.unsqueeze(0)
-            # Action $\in \mathbb R^3$ pero no se pueden dar al mismo tiempo la tecla de izquierda y derecha,
+            # Action$\in \mathbb R^3$ pero no se pueden dar al mismo tiempo la tecla de izquierda y derecha,
             # Se usan 2 Bernuillis, una de ellas usa 0, 1 para izquierda o derecha
 
             prob = agent(state_t)
-            dist_x = torch.distributions.Bernoulli(prob[0, 0])
+            dist_x = torch.distributions.Bernoulli(prob[0, 0]) #TODO: Podría probarse con una distribución ternaria, que permita mantenerse quieto
             action_x = dist_x.sample()
 
             dist_y = torch.distributions.Bernoulli(prob[0, 1])
@@ -128,9 +130,11 @@ def train_CNN():
             log_probs.append(log_prob)
             rewards.append(reward)
 
+        if grabar:
+            cv2.destroyAllWindows()
+            video.release()
+
         # Calculamos la loss final ponderada por los retornos futuros
-        cv2.destroyAllWindows()
-        video.release()
 
         loss = calculate_loss(log_probs, rewards, gamma=gamma)
         optimizer.zero_grad()
@@ -139,15 +143,14 @@ def train_CNN():
 
         return sum(rewards)
 
-    if True:  # TODO: Añadir opción por terminal para crear un video
-        video_name = "video_final.mp4"
-        height, width, layers = engine.get_pixels().shape
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        video = cv2.VideoWriter(video_name, fourcc, 60.0, (width, height))
-
     # Ejecutamos el entrenamiento
     print("Iniciando entrenamiento...")
-    for i in range(1):
+    for i in range(11):
+        if grabar:
+            video_name = f"video_it:{i}.mp4"
+            height, width, layers = engine.get_pixels().shape
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            video = cv2.VideoWriter(video_name, fourcc, 60.0, (width, height))
         score = train_one_episode()
         if i % 10 == 0:
             print(f"Episodio {i}: Puntuación final = {score}")
@@ -157,4 +160,4 @@ def train_CNN():
 
 
 if __name__ == "__main__":
-    train_CNN()
+    train_CNN(True)

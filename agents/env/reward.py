@@ -2,9 +2,9 @@ from Juego.settings import FPS, MAX_STEPS
 
 KILL_REWARD = 25
 TIME_REWARD = 1
-WIN_REWARD = 1000
-BEFORE_TIME_REWARD = 3
-FAIL_PUNISH = -400
+WIN_REWARD = 2000
+BEFORE_TIME_REWARD = 5
+FAIL_PUNISH = -2000
 
 
 class RewardFunction:
@@ -16,8 +16,11 @@ class RewardFunction:
 
     def calc(self, engine: Engine):
         reward = TIME_REWARD + (engine.kills - self.prev_kills) * KILL_REWARD
-
+        self.prev_kills = engine.kills
         if engine.done:
             if engine.won:
-                reward += WIN_REWARD
+                reward += (
+                    WIN_REWARD
+                    + (engine.max_steps - engine.step_count) * BEFORE_TIME_REWARD
+                )
         return reward
