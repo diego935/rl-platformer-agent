@@ -28,6 +28,7 @@ class Engine:
         self.kills = 0
         self.max_steps = MAX_STEPS
         self.reward_fn = RewardFunction()
+        self.reward_fn.reset(self.player.rect.x if self.player else None)
 
     def reset(self):
         self.level.reset()
@@ -37,7 +38,7 @@ class Engine:
         self.won = False
         self.step_count = 0
         self.kills = 0
-        self.reward_fn.reset()
+        self.reward_fn.reset(self.player.rect.x if self.player else None)
 
     def step(self, action):
         if self.done:
@@ -85,6 +86,40 @@ class Engine:
         for sprite in self.level.all_sprites:
             surf.blit(sprite.image, sprite.rect.topleft - offset)
         return np.array(pygame.surfarray.array3d(surf))
+
+    def get_obs_fast(self, width: int = 128, height: int = 72) -> np.ndarray:
+        """Renderiza directo a (height, width) uint8 grayscale sin Pygame 720p."""
+        obs = np.full((height, width), 12, dtype=np.uint8)
+        offset = self.level.get_camera_offset()
+        ox, oy = offset.x, offset.y
+        sx = width / SCREEN_WIDTH
+        sy = height / SCREEN_HEIGHT
+
+        def draw_rect(rect, val):
+            x0 = int((rect.left - ox) * sx)
+            x1 = int((rect.right - ox) * sx)
+            if x1 <= 0 or x0 >= width:
+                return
+            y0 = int((rect.top - oy) * sy)
+            y1 = int((rect.bottom - oy) * sy)
+            if y1 <= 0 or y0 >= height:
+                return
+            x0 = max(0, x0)
+            y0 = max(0, y0)
+            x1 = min(width, max(x0 + 1, x1))
+            y1 = min(height, max(y0 + 1, y1))
+            obs[y0:y1, x0:x1] = val
+
+        for tile in self.level.collision_sprites:
+            draw_rect(tile.rect, 185)
+        for enemy in self.level.enemy_sprites:
+            if enemy.alive:
+                draw_rect(enemy.rect, 115)
+        if self.goal:
+            draw_rect(self.goal.rect, 225)
+        if self.player:
+            draw_rect(self.player.rect, 255)
+        return obs
 
     def get_state(self):
         if not self.player or self.done:
