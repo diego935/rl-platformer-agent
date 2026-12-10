@@ -29,16 +29,21 @@ from Juego.engine import Engine
 
 # ---------- Device utils ----------
 def _load_state_dict_compat(model: nn.Module, state_dict: dict):
-    """Carga state_dict compatible con o sin torch.compile (_orig_mod. prefix)."""
+    """Carga state_dict compatible con o sin torch.compile (_orig_mod. prefix).
+    Omite capas cuyo shape no coincida (p. ej. cambio de cabeza fc4)."""
     target = getattr(model, "_orig_mod", model)
-    cleaned = {
-        (k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k): v
-        for k, v in state_dict.items()
-    }
-    try:
-        target.load_state_dict(cleaned, strict=True)
-    except RuntimeError:
-        target.load_state_dict(cleaned, strict=False)
+    target_sd = target.state_dict()
+    cleaned = {}
+    skipped = []
+    for k, v in state_dict.items():
+        name = k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k
+        if name in target_sd and target_sd[name].shape == v.shape:
+            cleaned[name] = v
+        else:
+            skipped.append(name)
+    if skipped:
+        print(f"[Load] Capas omitidas por cambio de arquitectura: {skipped}")
+    target.load_state_dict(cleaned, strict=False)
 
 
 def _raw_state_dict(model: nn.Module) -> dict:
@@ -84,26 +89,24 @@ class Agente_CNN(nn.Module):
 
         self.memoria = deque([torch.zeros(72, 128) for _ in range(4)], maxlen=4)
 
-        self.conv1 = nn.Conv2d(in_channels=4, out_channels=16, kernel_size=3, padding=1)
+        self.conv1 = nn.Conv2d(in_channels=4, out_channels=16, kernel_size=3, stride=2, padding=1)
         self.bn1 = nn.BatchNorm2d(16)
         self.conv2 = nn.Conv2d(
-            in_channels=16, out_channels=32, kernel_size=3, padding=1
+            in_channels=16, out_channels=32, kernel_size=3, stride=2, padding=1
         )
         self.bn2 = nn.BatchNorm2d(32)
-        self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
 
         self.conv3 = nn.Conv2d(
-            in_channels=32, out_channels=48, kernel_size=5, padding=2
+            in_channels=32, out_channels=48, kernel_size=3, stride=2, padding=1
         )
         self.bn3 = nn.BatchNorm2d(48)
 
-        self.avg_pool = nn.AdaptiveAvgPool2d((5, 5))
-
-        # FIX: conv3 48ch *5*5 =1200, no 800
-        self.fc1 = nn.Linear(48 * 5 * 5, 128)
+        # 72x128 -> /2 (36x64) -> /2 (18x32) -> /2 (9x16): 48 * 9 * 16 = 6912
+        self.fc1 = nn.Linear(48 * 9 * 16, 128)
         self.fc2 = nn.Linear(128, 32)
         self.fc3 = nn.Linear(32, 8)
-        self.fc4 = nn.Linear(8, 2)
+        # 5 logits: [izq, quieto, der] (3) + [no_saltar, saltar] (2)
+        self.fc4 = nn.Linear(8, 5)
 
     def memory_clear(self):
         self.memoria.clear()
@@ -111,25 +114,16 @@ class Agente_CNN(nn.Module):
             self.memoria.append(torch.zeros(72, 128))
 
     def forward(self, x):
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = F.relu(x)
-        x = self.conv2(x)
-        x = self.bn2(x)
-        x = self.pool(x)
-
-        x = self.conv3(x)
-        x = self.bn3(x)
-        x = F.relu(x)
-        x = self.avg_pool(x)
+        x = F.relu(self.bn1(self.conv1(x)))
+        x = F.relu(self.bn2(self.conv2(x)))
+        x = F.relu(self.bn3(self.conv3(x)))
         x = torch.flatten(x, 1)
 
         x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
         x = F.relu(self.fc3(x))
-        x = self.fc4(x)
-        x = torch.sigmoid(x)
-        return x
+        logits = self.fc4(x)
+        return logits
 
 
 def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_rollouts: int = 10, use_compile: bool = True, undersize: bool = False):
@@ -198,22 +192,26 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
         engine = Engine()
 
     # ---------- Losses ----------
-    def calculate_loss(log_probs, rewards, gamma=0.99, entropies=None, entropy_coef=0.01):
+    def calculate_loss(log_probs, rewards, gamma=0.99, entropies=None, entropy_coef=0.01, dones=None):
         returns = []
-        R = 0
-        for r in reversed(rewards):
-            R = r + gamma * R
-            returns.insert(0, R)
+        R = 0.0
+        if dones is None:
+            for r in reversed(rewards):
+                R = r + gamma * R
+                returns.insert(0, R)
+        else:
+            for r, d in zip(reversed(rewards), reversed(dones)):
+                if d:
+                    R = 0.0
+                R = r + gamma * R
+                returns.insert(0, R)
         returns = torch.tensor(returns, device=device, dtype=torch.float32)
         if len(returns) > 1:
             returns = (returns - returns.mean()) / (returns.std() + 1e-9)
         else:
             returns = returns - returns.mean()
         # returns ya en device, log_probs también
-        policy_loss = []
-        for log_prob, disc_return in zip(log_probs, returns):
-            policy_loss.append(-log_prob * disc_return)
-        loss = torch.stack(policy_loss).mean()
+        loss = -(torch.stack(log_probs) * returns).mean()
         if entropies is not None and len(entropies) > 0:
             entropy = torch.stack(entropies).mean()
             loss = loss - entropy_coef * entropy
@@ -246,19 +244,19 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
         video = cv2.VideoWriter(video_name, fourcc, 60.0, (w, h))
         print(f"[Video] {video_name} {w}x{h}")
 
-    # --- Modo vectorizado: PPO-like REINFORCE batched ---
+    # --- Modo vectorizado: REINFORCE batched por entorno ---
     if use_vector:
-        gamma = 0.93
+        gamma = 0.99
         for it in range(num_rollouts):
             # rollout collections por env (listas de listas)
             all_log_probs = [[] for _ in range(num_envs)]
             all_rewards = [[] for _ in range(num_envs)]
+            all_dones = [[] for _ in range(num_envs)]
             all_entropies = [[] for _ in range(num_envs)]
 
-            # memoria por env
+            # memoria por env y reset al inicio de cada rollout
             memorias = [deque([torch.zeros(72, 128) for _ in range(4)], maxlen=4) for _ in range(num_envs)]
             vec_env.reset()
-            dones = [False] * num_envs
             # rollout_steps steps vectorizados
             for t in range(rollout_steps):
                 if undersize:
@@ -290,17 +288,11 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
 
                 # Forward batched N=32 -> satura T4 (1 kernel vs 32)
                 with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=device.type == "cuda"):
-                    probs = agent(obs_gpu)  # (N,2)
+                    logits = agent(obs_gpu)  # (N,5)
 
-                # Sampling vectorizado en GPU (evita .item() por env)
-                p = probs[:, 0].clamp(1e-6, 1 - 1e-6)
-                p_stay = 1.0 - torch.abs(2 * p - 1)
-                p_left = torch.clamp(1 - 2 * p, min=0)
-                p_right = torch.clamp(2 * p - 1, min=0)
-                probs_x = torch.stack([p_left, p_stay, p_right], dim=1).clamp(min=1e-6)
-                probs_x = probs_x / probs_x.sum(dim=1, keepdim=True)
-                dist_x = torch.distributions.Categorical(probs=probs_x)
-                dist_y = torch.distributions.Bernoulli(probs[:, 1].clamp(1e-6, 1 - 1e-6))
+                # Sampling vectorizado en GPU con logits limpios: [izq, quieto, der] y [no_saltar, saltar]
+                dist_x = torch.distributions.Categorical(logits=logits[:, :3].float())
+                dist_y = torch.distributions.Categorical(logits=logits[:, 3:].float())
                 action_x_idx = dist_x.sample()
                 action_y = dist_y.sample()
                 log_probs = dist_x.log_prob(action_x_idx) + dist_y.log_prob(action_y)
@@ -326,12 +318,12 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
                     f = np.transpose(vec_env.get_pixels(0), (1, 0, 2))
                     video.write(cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
 
-                # Acumular por env no-done (si done, se resetea memoria en próximo rollout externo simple)
+                # Acumular por env
                 for i in range(num_envs):
                     all_log_probs[i].append(log_probs[i])
                     all_rewards[i].append(float(rewards[i]))
+                    all_dones[i].append(bool(dones_step[i]))
                     all_entropies[i].append(entropies[i])
-                    # frame skip 3 ya incluido en vec_env.step? si no, añadir aquí
 
                 # Reset envs terminados dentro del rollout (mantener batch lleno)
                 for i, d in enumerate(dones_step):
@@ -341,22 +333,33 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
                         for _ in range(4):
                             memorias[i].append(torch.zeros(72, 128))
 
-            # --- Update: juntar todos los envs en 1 batch grande ---
-            # Aplanar (T*N) muestras -> 1 update con grad acumulado
+            # --- Update: returns independientes por env respetando done ---
             flat_log = []
-            flat_rew = []
+            flat_returns = []
             flat_ent = []
             for i in range(num_envs):
+                env_returns = []
+                R = 0.0
+                for r, d in zip(reversed(all_rewards[i]), reversed(all_dones[i])):
+                    if d:
+                        R = 0.0
+                    R = r + gamma * R
+                    env_returns.insert(0, R)
                 flat_log.extend(all_log_probs[i])
-                flat_rew.extend(all_rewards[i])
+                flat_returns.extend(env_returns)
                 flat_ent.extend(all_entropies[i])
 
             if len(flat_log) == 0:
                 continue
 
-            # Loss en GPU (returns en device)
-            loss = calculate_loss(flat_log, flat_rew, gamma=gamma, entropies=flat_ent, entropy_coef=0.01)
-            avg_ent = torch.stack(flat_ent).mean().item() if len(flat_ent) > 0 else 0.0
+            returns_t = torch.tensor(flat_returns, device=device, dtype=torch.float32)
+            if len(returns_t) > 1:
+                returns_t = (returns_t - returns_t.mean()) / (returns_t.std() + 1e-9)
+            else:
+                returns_t = returns_t - returns_t.mean()
+            entropy_t = torch.stack(flat_ent).mean()
+            loss = -(torch.stack(flat_log) * returns_t).mean() - 0.01 * entropy_t
+            avg_ent = float(entropy_t.item())
 
             optimizer.zero_grad(set_to_none=True)
             if scaler.is_enabled():
@@ -397,7 +400,7 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
 
     else:
         # --- Fallback 1 env (modo original pero optimizado GPU) ---
-        def train_one_episode(gamma=0.93):
+        def train_one_episode(gamma=0.99):
             engine.reset()
             log_probs = []
             rewards = []
@@ -424,16 +427,10 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
                     state_t = state_t.to(memory_format=torch.channels_last)
 
                 with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=device.type == "cuda"):
-                    prob = agent(state_t)
-                p = prob[0, 0].clamp(1e-6, 1 - 1e-6)
-                p_stay = 1.0 - torch.abs(2 * p - 1)
-                p_left = torch.clamp(1 - 2 * p, min=0)
-                p_right = torch.clamp(2 * p - 1, min=0)
-                probs_x = torch.stack([p_left, p_stay, p_right]).clamp(min=1e-6)
-                probs_x = probs_x / probs_x.sum()
-                dist_x = torch.distributions.Categorical(probs=probs_x)
+                    logits = agent(state_t)
+                dist_x = torch.distributions.Categorical(logits=logits[0, :3].float())
                 action_x_idx = dist_x.sample()
-                dist_y = torch.distributions.Bernoulli(prob[0, 1].clamp(1e-6, 1 - 1e-6))
+                dist_y = torch.distributions.Categorical(logits=logits[0, 3:].float())
                 action_y = dist_y.sample()
                 log_prob = dist_x.log_prob(action_x_idx) + dist_y.log_prob(action_y)
                 entropy = dist_x.entropy() + dist_y.entropy()
@@ -445,7 +442,7 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
                 else:
                     action = ActionState(0, 1, int(action_y.item()))
                 reward, done, info = engine.step(action)
-                for _ in range(3):
+                for _ in range(4):
                     if grabar and video is not None:
                         f = np.transpose(engine.get_pixels(), (1, 0, 2))
                         video.write(cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
@@ -574,22 +571,18 @@ if __name__ == "__main__":
                 state_t = torch.stack(list(agente.memoria), dim=0).unsqueeze(0).to(device)
                 if device.type == "cuda":
                     state_t = state_t.to(memory_format=torch.channels_last)
-                prob = agente(state_t)
-                sigma = 0.1
-                p_x_raw = prob[0, 0].item()
-                p_y_raw = prob[0, 1].item()
-                p_x = float(np.clip(p_x_raw + np.random.randn() * sigma, 0, 1))
-                p_y = float(np.clip(p_y_raw + np.random.randn() * sigma, 0, 1))
-                if p_x < 0.33:
+                logits = agente(state_t)
+                idx = int(logits[0, :3].argmax().item())
+                jump = int(logits[0, 3:].argmax().item())
+                if idx == 0:
                     left, right = 1, 0
-                elif p_x > 0.66:
+                elif idx == 2:
                     left, right = 0, 1
                 else:
                     left, right = 0, 0
-                jump = int(p_y > 0.5)
                 action = ActionState(left, right, jump)
                 reward, done, info = engine.step(action)
-                for _ in range(3):
+                for _ in range(4):
                     if not done:
                         r, done, _ = engine.step(action)
                         reward += r

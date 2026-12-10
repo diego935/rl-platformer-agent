@@ -15,25 +15,20 @@ from Juego.engine import Engine
 
 
 def _load_state_dict_compat(model: nn.Module, state_dict: dict, strict: bool = True):
-    """Carga state_dict compatible con torch.compile (_orig_mod. prefix)."""
-    # torch.compile envuelve el módulo y guarda keys como "_orig_mod.xxx"
+    """Carga state_dict compatible con torch.compile (_orig_mod. prefix).
+    Omite capas cuyo shape no coincida (p. ej. cambio de cabeza fc4)."""
+    target_sd = model.state_dict()
     cleaned = {}
+    skipped = []
     for k, v in state_dict.items():
-        if k.startswith("_orig_mod."):
-            k = k[len("_orig_mod.") :]
-        # también por si se usó DDP/compile anidado: "module." o "model."
-        # (no necesario aquí pero no hace daño)
-        cleaned[k] = v
-    # Si strict=True falla por num_batches_tracked faltante/sobrante, usar strict=False
-    # pero intentamos primero strict para detectar shape mismatch
-    try:
-        model.load_state_dict(cleaned, strict=strict)
-    except RuntimeError as e:
-        if strict:
-            # reintentar sin strict para tolerar buffers como num_batches_tracked
-            model.load_state_dict(cleaned, strict=False)
+        name = k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k
+        if name in target_sd and target_sd[name].shape == v.shape:
+            cleaned[name] = v
         else:
-            raise e
+            skipped.append(name)
+    if skipped:
+        print(f"[Load] Capas omitidas por cambio de arquitectura: {skipped}")
+    model.load_state_dict(cleaned, strict=False)
 
 
 class Agente_CNN(nn.Module):
@@ -44,27 +39,25 @@ class Agente_CNN(nn.Module):
 
         self.memoria = deque([torch.zeros(72, 128) for _ in range(4)], maxlen=4)
 
-        self.conv1 = nn.Conv2d(in_channels=4, out_channels=16, kernel_size=3, padding=1)
+        self.conv1 = nn.Conv2d(in_channels=4, out_channels=16, kernel_size=3, stride=2, padding=1)
         self.bn1 = nn.BatchNorm2d(16)
         self.conv2 = nn.Conv2d(
-            in_channels=16, out_channels=32, kernel_size=3, padding=1
+            in_channels=16, out_channels=32, kernel_size=3, stride=2, padding=1
         )
         self.bn2 = nn.BatchNorm2d(32)  # El número debe coincidir con out_channels
-        self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
 
         self.conv3 = nn.Conv2d(
-            in_channels=32, out_channels=48, kernel_size=5, padding=2
+            in_channels=32, out_channels=48, kernel_size=3, stride=2, padding=1
         )
         self.bn3 = nn.BatchNorm2d(48)
 
-        self.avg_pool = nn.AdaptiveAvgPool2d((5, 5))
-
-        self.fc1 = nn.Linear(48 * 5 * 5, 128)
+        # 72x128 -> /2 (36x64) -> /2 (18x32) -> /2 (9x16): 48 * 9 * 16 = 6912
+        self.fc1 = nn.Linear(48 * 9 * 16, 128)
         self.fc2 = nn.Linear(128, 32)
         self.fc3 = nn.Linear(32, 8)
         self.fc4 = nn.Linear(
-            8, 2
-        )  # [x, y] en [0,1] via sigmoid -> mapeado a [-1,1] con 2*p-1; x: <0.33 izq, >0.66 der, centro quieto; y: >0.5 salto
+            8, 5
+        )  # 5 logits: [izq, quieto, der] (3) + [no_saltar, saltar] (2)
 
     def memory_clear(self):
         self.memoria.clear()
@@ -72,29 +65,19 @@ class Agente_CNN(nn.Module):
             self.memoria.append(torch.zeros(72, 128))
 
     def forward(self, x):
-        # 1. Ejecutar el primer bloque
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = F.relu(x)
-        x = self.conv2(x)
-        x = self.bn2(x)
-        x = self.pool(x)
-
-        # 2. Ejecutar el segundo bloque
-        x = self.conv3(x)
-        x = self.bn3(x)
-        x = F.relu(x)
-        x = self.avg_pool(x)
-        # 3. Aplanar los datos (de mapas 2D a un vector 1D)
+        # 1. Bloques convolucionales con stride=2 (preserva rejilla espacial 9x16)
+        x = F.relu(self.bn1(self.conv1(x)))
+        x = F.relu(self.bn2(self.conv2(x)))
+        x = F.relu(self.bn3(self.conv3(x)))
+        # 2. Aplanar los datos (de mapas 2D a un vector 1D)
         x = torch.flatten(x, 1)
 
-        # 4. Decisión final con las capas lineales
+        # 4. Decisión final con las capas lineales (logits directos sin sigmoide)
         x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
         x = F.relu(self.fc3(x))
-        x = self.fc4(x)
-        x = torch.sigmoid(x)  # Convierte $(x,y)\in [0,1] \times [0,1]$
-        return x
+        logits = self.fc4(x)
+        return logits
 
 
 def train_CNN(grabar: bool, undersize: bool = False):
@@ -128,7 +111,7 @@ def train_CNN(grabar: bool, undersize: bool = False):
             loss = loss - entropy_coef * entropy
         return loss
 
-    def train_one_episode(gamma=0.93):
+    def train_one_episode(gamma=0.99):
         engine.reset()
         log_probs = []
         rewards = []
@@ -154,22 +137,16 @@ def train_CNN(grabar: bool, undersize: bool = False):
             state_t = torch.stack(list(agent.memoria), dim=0)
             state_t = state_t.unsqueeze(0)
 
-            # Action con opción quieto en X: prob[0] en [0,1] mapeado a [-1,1] via 2*p-1
-            # tercios: [0,0.33) izq, [0.33,0.66] quieto, (0.66,1] der; prob[1] >0.5 salto
-            # Distribución ternaria derivada de p: p_left=max(0,1-2p), p_stay=1-|2p-1|, p_right=max(0,2p-1)
-            prob = agent(state_t)
-            p = prob[0, 0].clamp(1e-6, 1 - 1e-6)
-            p_stay = 1.0 - torch.abs(2 * p - 1)
-            p_left = torch.clamp(1 - 2 * p, min=0)
-            p_right = torch.clamp(2 * p - 1, min=0)
-            probs_x = torch.stack([p_left, p_stay, p_right]).clamp(min=1e-6)
-            probs_x = probs_x / probs_x.sum()
+            # Logits limpios: [izq, quieto, der] y [no_saltar, saltar]
+            logits = agent(state_t)
             dist_x = torch.distributions.Categorical(
-                probs=probs_x
+                logits=logits[0, :3]
             )  # 0: izq, 1: quieto, 2: der
             action_x_idx = dist_x.sample()
 
-            dist_y = torch.distributions.Bernoulli(prob[0, 1].clamp(1e-6, 1 - 1e-6))
+            dist_y = torch.distributions.Categorical(
+                logits=logits[0, 3:]
+            )  # 0: no saltar, 1: saltar
             action_y = dist_y.sample()
 
             log_prob = dist_x.log_prob(action_x_idx) + dist_y.log_prob(action_y)
@@ -184,7 +161,7 @@ def train_CNN(grabar: bool, undersize: bool = False):
                 action = ActionState(0, 1, int(action_y.item()))
 
             reward, done, info = engine.step(action)
-            for _ in range(3):
+            for _ in range(4):
                 if grabar and video is not None:
                     f = np.transpose(engine.get_pixels(), (1, 0, 2))
                     video.write(cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
@@ -377,23 +354,19 @@ if __name__ == "__main__":
                 agente.memoria.append(state_t)
                 state_t = torch.stack(list(agente.memoria), dim=0).unsqueeze(0)
 
-                prob = agente(state_t)
-                sigma = 0.1
-                p_x_raw = prob[0, 0].item()
-                p_y_raw = prob[0, 1].item()
-                p_x = float(np.clip(p_x_raw + np.random.randn() * sigma, 0, 1))
-                p_y = float(np.clip(p_y_raw + np.random.randn() * sigma, 0, 1))
-                if p_x < 0.33:
+                logits = agente(state_t)
+                idx = int(logits[0, :3].argmax().item())
+                jump = int(logits[0, 3:].argmax().item())
+                if idx == 0:
                     left, right = 1, 0
-                elif p_x > 0.66:
+                elif idx == 2:
                     left, right = 0, 1
                 else:
                     left, right = 0, 0
-                jump = int(p_y > 0.5)
                 action = ActionState(left, right, jump)
 
                 reward, done, info = engine.step(action)
-                for _ in range(3):
+                for _ in range(4):
                     if not done:
                         r, done, _ = engine.step(action)
                         reward += r
