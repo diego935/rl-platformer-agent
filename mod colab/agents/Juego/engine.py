@@ -18,7 +18,7 @@ from .settings import (
 
 
 class Engine:
-    def __init__(self, level_data=None):
+    def __init__(self, level_data=None, max_steps=None):
         self.level = Level(level_data)
         self.player = self.level.player
         self.goal = self.level.goal
@@ -26,7 +26,7 @@ class Engine:
         self.won = False
         self.step_count = 0
         self.kills = 0
-        self.max_steps = MAX_STEPS
+        self.max_steps = MAX_STEPS if max_steps is None else max_steps
         self.reward_fn = RewardFunction()
         self.reward_fn.reset(self.player.rect.x if self.player else None)
 
@@ -131,7 +131,7 @@ class Engine:
                 self.player.direction.x,
                 self.player.direction.y / 20.0,
                 float(self.player.on_floor),
-                (GOAL_X - self.player.rect.x) / MAP_WIDTH,
+                ((self.goal.rect.x if self.goal else GOAL_X) - self.player.rect.x) / MAP_WIDTH,
                 self.step_count / self.max_steps,
             ],
             dtype=np.float32,

@@ -6,8 +6,8 @@ from env.reward import RewardFunction
 
 
 class GameEnv:
-    def __init__(self, obs_type='state', level_data=None):
-        self.engine = Engine(level_data)
+    def __init__(self, obs_type='state', level_data=None, max_steps=None):
+        self.engine = Engine(level_data, max_steps=max_steps)
         self.obs_type = obs_type
         self.reward_fn = RewardFunction()
         self.action_space = 3

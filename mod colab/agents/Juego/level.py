@@ -16,7 +16,8 @@ class Level:
         self.player = None
         self.goal = None
         self.current_offset = pygame.math.Vector2(0, 0)
-        self._load_level(level_data or LEVEL_MAP)
+        self.level_data = level_data or LEVEL_MAP
+        self._load_level(self.level_data)
 
     def _load_level(self, map_data):
         for row_idx, row in enumerate(map_data):
@@ -74,4 +75,4 @@ class Level:
         self.player = None
         self.goal = None
         self.current_offset = pygame.math.Vector2(0, 0)
-        self._load_level(LEVEL_MAP)
+        self._load_level(self.level_data)

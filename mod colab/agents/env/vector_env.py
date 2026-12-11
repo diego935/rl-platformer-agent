@@ -10,10 +10,10 @@ from Juego.engine import Engine
 
 
 class MarioVectorEnv:
-    def __init__(self, num_envs: int = 16, level_data=None, frame_skip: int = 5):
+    def __init__(self, num_envs: int = 16, level_data=None, frame_skip: int = 5, max_steps=None):
         self.num_envs = num_envs
         self.frame_skip = frame_skip
-        self.engines = [Engine(level_data) for _ in range(num_envs)]
+        self.engines = [Engine(level_data, max_steps=max_steps) for _ in range(num_envs)]
         self.dones = [False] * num_envs
 
     def reset(self, indices=None):

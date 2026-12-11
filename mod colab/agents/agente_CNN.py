@@ -13,6 +13,7 @@ import os
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
 import csv
+import math
 from collections import deque
 from pathlib import Path
 
@@ -26,6 +27,9 @@ import torchvision.transforms as T
 
 from Juego.action_state import ActionState
 from Juego.engine import Engine
+from Juego.levels import LEVELS
+
+FRAME_SKIP = 5
 
 # ---------- Device utils ----------
 def _load_state_dict_compat(model: nn.Module, state_dict: dict):
@@ -51,6 +55,31 @@ def _raw_state_dict(model: nn.Module) -> dict:
     return getattr(model, "_orig_mod", model).state_dict()
 
 
+def _load_checkpoint_compat(model: nn.Module, ckpt_obj: dict, optimizer=None):
+    """Carga checkpoint compatible con formato antiguo (raw state_dict) y nuevo ({model, optimizer})."""
+    if isinstance(ckpt_obj, dict) and "model" in ckpt_obj:
+        _load_state_dict_compat(model, ckpt_obj["model"])
+        if optimizer is not None and "optimizer" in ckpt_obj:
+            try:
+                optimizer.load_state_dict(ckpt_obj["optimizer"])
+                print("[Load] Estado de Adam restaurado")
+            except Exception as e:
+                print(f"[Load] No se pudo restaurar Adam (cambio de arquitectura): {e}")
+    else:
+        _load_state_dict_compat(model, ckpt_obj)
+
+
+def _save_checkpoint(model: nn.Module, optimizer, path: Path):
+    """Guarda pesos limpios + estado del optimizador."""
+    torch.save(
+        {
+            "model": _raw_state_dict(model),
+            "optimizer": optimizer.state_dict(),
+        },
+        path,
+    )
+
+
 def get_device():
     if torch.cuda.is_available():
         return torch.device("cuda")
@@ -67,8 +96,10 @@ def get_drive_dir() -> Path:
         if p.parent.exists():  # /content/drive/MyDrive existe => estamos en Colab con Drive montado
             p.mkdir(parents=True, exist_ok=True)
             return p
-    # local fallback: carpeta del script
-    return Path(__file__).resolve().parent.parent.parent / "mod colab"
+    # local fallback: carpeta raíz del proyecto (padre de agents/)
+    fallback = Path(__file__).resolve().parent.parent
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 def get_autocast_dtype():
@@ -126,15 +157,28 @@ class Agente_CNN(nn.Module):
         return logits
 
 
-def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_rollouts: int = 10, use_compile: bool = True, undersize: bool = False):
+def train_CNN(
+    grabar: bool,
+    num_envs: int = 16,
+    rollout_steps: int | None = None,
+    num_rollouts: int = 10,
+    use_compile: bool = True,
+    undersize: bool = False,
+    level_data=None,
+    max_steps: int | None = None,
+):
     """Entrenamiento vectorizado para T4.
 
     Args:
         grabar: grabar video (solo primer env para no saturar CPU)
         num_envs: nº envs paralelos SyncVectorEnv (T4 16GB -> 16-32 óptimo)
-        rollout_steps: steps por rollout antes de update
+        rollout_steps: steps por rollout antes de update (None -> derivado de max_steps o 128)
         use_compile: torch.compile (desactivar si falla en Colab viejo)
+        level_data: mapa del nivel (None -> LEVEL_MAP por defecto)
+        max_steps: máximo de frames por episodio (None -> MAX_STEPS por defecto)
     """
+    if rollout_steps is None:
+        rollout_steps = math.ceil(max_steps / FRAME_SKIP) if max_steps is not None else 128
     device = get_device()
     print(f"[Device] {device} | {torch.cuda.get_device_name(0) if device.type=='cuda' else 'CPU'}")
     if device.type == "cuda":
@@ -150,6 +194,21 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
     if device.type == "cuda":
         agent = agent.to(memory_format=torch.channels_last)
 
+    optimizer = optim.Adam(agent.parameters(), lr=3e-4)
+
+    model_path = DRIVE_DIR / "mario_agente_final.pth"
+    if model_path.exists():
+        _load_checkpoint_compat(agent, torch.load(model_path, map_location=device), optimizer=optimizer)
+        print(f"Pesos previos cargados: {model_path}")
+    else:
+        # fallback path local vieja
+        alt = Path("mario_agente_final.pth")
+        if alt.exists():
+            _load_checkpoint_compat(agent, torch.load(alt, map_location=device), optimizer=optimizer)
+            print(f"Pesos cargados legacy: {alt}")
+        else:
+            print("No se encontró modelo previo. Desde cero...")
+
     if use_compile and hasattr(torch, "compile"):
         try:
             agent = torch.compile(agent, mode="max-autotune")
@@ -157,20 +216,6 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
         except Exception as e:
             print(f"[Compile] skip: {e}")
 
-    model_path = DRIVE_DIR / "mario_agente_final.pth"
-    if model_path.exists():
-        _load_state_dict_compat(agent, torch.load(model_path, map_location=device))
-        print(f"Pesos previos cargados: {model_path}")
-    else:
-        # fallback path local vieja
-        alt = Path("mario_agente_final.pth")
-        if alt.exists():
-            _load_state_dict_compat(agent, torch.load(alt, map_location=device))
-            print(f"Pesos cargados legacy: {alt}")
-        else:
-            print("No se encontró modelo previo. Desde cero...")
-
-    optimizer = optim.Adam(agent.parameters(), lr=3e-4)
     autocast_dtype = get_autocast_dtype()
     scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and autocast_dtype == torch.float16))
     print(f"[AMP] {autocast_dtype} | scaler {scaler.is_enabled()}")
@@ -182,14 +227,19 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
     try:
         from env.vector_env import MarioVectorEnv
 
-        vec_env = MarioVectorEnv(num_envs=num_envs)
+        vec_env = MarioVectorEnv(
+            num_envs=num_envs,
+            level_data=level_data,
+            frame_skip=FRAME_SKIP,
+            max_steps=max_steps,
+        )
         use_vector = True
         print(f"[VectorEnv] SyncVectorEnv {num_envs} envs | rollout {rollout_steps} | batch {num_envs*rollout_steps}")
     except Exception as e:
         print(f"[VectorEnv] fallback 1 env: {e}")
         vec_env = None
         use_vector = False
-        engine = Engine()
+        engine = Engine(level_data, max_steps=max_steps)
 
     # ---------- Losses ----------
     def calculate_loss(log_probs, rewards, gamma=0.99, entropies=None, entropy_coef=0.01, dones=None):
@@ -358,7 +408,7 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
             else:
                 returns_t = returns_t - returns_t.mean()
             entropy_t = torch.stack(flat_ent).mean()
-            loss = -(torch.stack(flat_log) * returns_t).mean() - 0.01 * entropy_t
+            loss = -(torch.stack(flat_log) * returns_t).mean() - 0.005 * entropy_t
             avg_ent = float(entropy_t.item())
 
             optimizer.zero_grad(set_to_none=True)
@@ -388,11 +438,12 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
                     writer.writerow(["episode", "loss", "reward", "entropy"])
                 writer.writerow([existing_rows + 1, float(loss.item()), avg_rew, float(avg_ent)])
 
-            # ckpt en Drive cada rollout
-            ckpt = DRIVE_DIR / f"ckpt_it{it}.pth"
-            torch.save(_raw_state_dict(agent), ckpt)
-            torch.save(_raw_state_dict(agent), model_path)
-            print(f"[ckpt] {ckpt}")
+            # Siempre actualiza mario_agente_final.pth; ckpt histórico cada 50 rollouts
+            _save_checkpoint(agent, optimizer, model_path)
+            if (it + 1) % 50 == 0 or it == num_rollouts - 1:
+                ckpt = DRIVE_DIR / f"ckpt_it{it}.pth"
+                _save_checkpoint(agent, optimizer, ckpt)
+                print(f"[ckpt] {ckpt}")
 
         if video is not None:
             video.release()
@@ -463,7 +514,7 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
                 entropies.append(entropy)
             if grabar and video is not None:
                 pass
-            loss = calculate_loss(log_probs, rewards, gamma=gamma, entropies=entropies, entropy_coef=0.01)
+            loss = calculate_loss(log_probs, rewards, gamma=gamma, entropies=entropies, entropy_coef=0.005)
             optimizer.zero_grad(set_to_none=True)
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -477,7 +528,7 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
                 optimizer.step()
             return sum(rewards)
 
-        engine = Engine()
+        engine = Engine(level_data, max_steps=max_steps)
         for i in range(num_rollouts):
             if grabar:
                 video_name = str(DRIVE_DIR / f"video_it:{i}.mp4") if "/content/drive" in str(DRIVE_DIR) else f"video_it:{i}.mp4"
@@ -493,11 +544,12 @@ def train_CNN(grabar: bool, num_envs: int = 16, rollout_steps: int = 128, num_ro
             if grabar and video is not None:
                 video.release()
                 cv2.destroyAllWindows()
-            # ckpt Drive
-            torch.save(_raw_state_dict(agent), DRIVE_DIR / f"ckpt_it{i}.pth")
-            torch.save(_raw_state_dict(agent), model_path)
+            # ckpt Drive cada 50 episodios
+            _save_checkpoint(agent, optimizer, model_path)
+            if (i + 1) % 50 == 0 or i == num_rollouts - 1:
+                _save_checkpoint(agent, optimizer, DRIVE_DIR / f"ckpt_it{i}.pth")
 
-    torch.save(_raw_state_dict(agent), model_path)
+    _save_checkpoint(agent, optimizer, model_path)
     print(f"Pesos guardados: {model_path}")
 
 
@@ -509,19 +561,61 @@ if __name__ == "__main__":
     group.add_argument("--train", action="store_true", dest="train", help="Entrenar (default)")
     group.add_argument("--eval", action="store_false", dest="train", help="Evaluar")
     parser.set_defaults(train=True)
+    level_choices = ", ".join(f"{idx}:{lvl['name']}" for idx, lvl in enumerate(LEVELS))
     parser.add_argument("--no-record", action="store_false", dest="record", help="Sin video")
     parser.add_argument("--num-envs", type=int, default=16, help="Envs paralelos (T4: 16-32)")
-    parser.add_argument("--rollout", type=int, default=128, help="Steps por rollout")
+    parser.add_argument(
+        "--level",
+        type=int,
+        default=None,
+        help=f"Nivel a usar ({level_choices}). Si no se indica, usa el nivel por defecto.",
+    )
+    parser.add_argument(
+        "--rollout",
+        type=int,
+        default=None,
+        help="Steps por rollout (si no se indica, usa ceil(max_steps/5) del nivel, o 128 por defecto)",
+    )
     parser.add_argument("--rollouts", type=int, default=10, help="Número de rollouts (o episodios en 1 env)")
     parser.add_argument("--no-compile", action="store_true", help="Desactiva torch.compile")
     parser.add_argument("--undersize", "--fast-obs", action="store_true", dest="undersize", help="Renderiza directo a 128x72 grayscale (muy rápido)")
     parser.set_defaults(record=True)
     args = parser.parse_args()
 
-    print(f"Grabación: {'ON' if args.record else 'OFF'} | Envs: {args.num_envs} | Rollout: {args.rollout} | Rollouts: {args.rollouts} | Undersize: {'ON' if args.undersize else 'OFF'}")
+    level_data = None
+    level_max_steps = None
+    level_label = "default"
+    if args.level is not None:
+        if not (0 <= args.level < len(LEVELS)):
+            parser.error(f"--level debe estar entre 0 y {len(LEVELS) - 1} ({level_choices})")
+        level_cfg = LEVELS[args.level]
+        level_data = level_cfg["map"]
+        level_max_steps = level_cfg["max_steps"]
+        level_label = f"{args.level}:{level_cfg['name']} (max_steps={level_max_steps})"
+
+    rollout_steps = (
+        args.rollout
+        if args.rollout is not None
+        else (math.ceil(level_max_steps / FRAME_SKIP) if level_max_steps is not None else 128)
+    )
+
+    print(
+        f"Grabación: {'ON' if args.record else 'OFF'} | Nivel: {level_label} | "
+        f"Envs: {args.num_envs} | Rollout: {rollout_steps} | Rollouts: {args.rollouts} | "
+        f"Undersize: {'ON' if args.undersize else 'OFF'}"
+    )
 
     if args.train:
-        train_CNN(args.record, num_envs=args.num_envs, rollout_steps=args.rollout, num_rollouts=args.rollouts, use_compile=not args.no_compile, undersize=args.undersize)
+        train_CNN(
+            args.record,
+            num_envs=args.num_envs,
+            rollout_steps=rollout_steps,
+            num_rollouts=args.rollouts,
+            use_compile=not args.no_compile,
+            undersize=args.undersize,
+            level_data=level_data,
+            max_steps=level_max_steps,
+        )
     else:
         import pygame
 
@@ -535,13 +629,13 @@ if __name__ == "__main__":
         alt = Path("mario_agente_final.pth")
         load_path = model_path if model_path.exists() else alt
         if load_path.exists():
-            _load_state_dict_compat(agente, torch.load(load_path, map_location=device))
+            _load_checkpoint_compat(agente, torch.load(load_path, map_location=device))
             print(f"Pesos cargados: {load_path}")
         else:
             raise FileNotFoundError(f"No se encontró {model_path} ni {alt}")
         agente.eval()
         with torch.no_grad():
-            engine = Engine()
+            engine = Engine(level_data, max_steps=level_max_steps)
             resize_transform = T.Resize((72, 128))
             agente.memory_clear()
             engine.reset()

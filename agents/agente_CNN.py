@@ -12,6 +12,7 @@ import torch.optim as optim
 import torchvision.transforms as T
 from Juego.action_state import ActionState
 from Juego.engine import Engine
+from Juego.levels import LEVELS
 
 
 def _load_state_dict_compat(model: nn.Module, state_dict: dict, strict: bool = True):
@@ -80,7 +81,7 @@ class Agente_CNN(nn.Module):
         return logits
 
 
-def train_CNN(grabar: bool, undersize: bool = False):
+def train_CNN(grabar: bool, undersize: bool = False, level_data=None, max_steps=None):
 
     def calculate_loss(
         log_probs, rewards, gamma=0.99, entropies=None, entropy_coef=0.01
@@ -201,7 +202,7 @@ def train_CNN(grabar: bool, undersize: bool = False):
 
         return sum(rewards), float(loss.item()), float(avg_entropy)
 
-    engine = Engine()
+    engine = Engine(level_data, max_steps=max_steps)
     agent = Agente_CNN()
 
     model_path = Path("mario_agente_final.pth")
@@ -272,6 +273,13 @@ if __name__ == "__main__":
 
     parser.set_defaults(train=True)
 
+    level_choices = ", ".join(f"{idx}:{lvl['name']}" for idx, lvl in enumerate(LEVELS))
+    parser.add_argument(
+        "--level",
+        type=int,
+        default=None,
+        help=f"Nivel a usar ({level_choices}). Si no se indica, usa el nivel por defecto.",
+    )
     parser.add_argument(
         "--no-record",
         action="store_false",
@@ -289,15 +297,32 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    level_data = None
+    level_max_steps = None
+    level_label = "default"
+    if args.level is not None:
+        if not (0 <= args.level < len(LEVELS)):
+            parser.error(f"--level debe estar entre 0 y {len(LEVELS) - 1} ({level_choices})")
+        level_cfg = LEVELS[args.level]
+        level_data = level_cfg["map"]
+        level_max_steps = level_cfg["max_steps"]
+        level_label = f"{args.level}:{level_cfg['name']} (max_steps={level_max_steps})"
+
     record = args.record
     if record:
         print("Grabación: ACTIVADA")
     else:
         print("Grabación: DESACTIVADA")
+    print(f"Nivel: {level_label}")
 
     if args.train:
         print("Modo seleccionado: ENTRENAMIENTO")
-        train_CNN(record, undersize=args.undersize)
+        train_CNN(
+            record,
+            undersize=args.undersize,
+            level_data=level_data,
+            max_steps=level_max_steps,
+        )
     else:
         print("Modo seleccionado: EVALUACIÓN")
         import os
@@ -318,7 +343,7 @@ if __name__ == "__main__":
         agente.eval()
 
         with torch.no_grad():
-            engine = Engine()
+            engine = Engine(level_data, max_steps=level_max_steps)
             resize_transform = T.Resize((72, 128))
             agente.memory_clear()
             engine.reset()
